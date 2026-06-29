@@ -2,6 +2,7 @@
 // The implementation is largely based on the implementation of Faiss.
 // https://github.com/facebookresearch/faiss/wiki/Fast-accumulation-of-PQ-and-AQ-codes-(FastScan)
 #pragma once
+#include <cstdint>
 #include <immintrin.h>
 #include <iostream>
 #include <cstdlib>

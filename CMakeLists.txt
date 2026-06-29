@@ -93,6 +93,7 @@ if(BBC_BUILD_BBC AND Eigen3_FOUND AND BBC_HAS_X86_SIMD_SORT)
     src/bbc/rabitq/src)
   target_compile_definitions(bbc_rabitq_index PRIVATE SCAN)
   bbc_add_x86simdsort(bbc_rabitq_index)
+  target_link_libraries(bbc_rabitq_index PRIVATE aio)
 
   bbc_add_rabitq_target(
     bbc_rabitq_search
@@ -100,6 +101,7 @@ if(BBC_BUILD_BBC AND Eigen3_FOUND AND BBC_HAS_X86_SIMD_SORT)
     src/bbc/rabitq/src)
   target_compile_definitions(bbc_rabitq_search PRIVATE FAST_SCAN)
   bbc_add_x86simdsort(bbc_rabitq_search)
+  target_link_libraries(bbc_rabitq_search PRIVATE aio)
 
   if(BBC_BUILD_ASYNC_IO)
     bbc_add_rabitq_target(
@@ -128,11 +130,13 @@ if(BBC_BUILD_OPQ)
   target_include_directories(opq_search PRIVATE src/baselines/opq)
   bbc_target_defaults(opq_search)
   bbc_add_x86simdsort(opq_search)
+  target_link_libraries(opq_search PRIVATE aio)
 
   add_executable(bbc_opq_search src/bbc/opq/query.cpp)
   target_include_directories(bbc_opq_search PRIVATE src/bbc/opq)
   bbc_target_defaults(bbc_opq_search)
   bbc_add_x86simdsort(bbc_opq_search)
+  target_link_libraries(bbc_opq_search PRIVATE aio uring)
 
   if(BBC_BUILD_ASYNC_IO)
     add_executable(opq_search_async src/baselines/opq/query_on_disk.cpp)
