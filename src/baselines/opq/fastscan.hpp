@@ -82,7 +82,7 @@ public:
   void save(char *filename);
   void save_disk(char *filename);
   void load(char *filename);
-  void load_disk(char *filename, unsigned num_cand);
+  void load_disk(char *filename, const char *vector_path, unsigned num_cand);
 };
 
 IVF_PQFastScan::IVF_PQFastScan()
@@ -540,7 +540,8 @@ void IVF_PQFastScan::load(char *filename) {
   std::cerr << "loaded!" << std::endl;
 }
 
-void IVF_PQFastScan::load_disk(char *filename, unsigned num_cand) {
+void IVF_PQFastScan::load_disk(char *filename, const char *vector_path,
+                               unsigned num_cand) {
   std::ifstream input(filename, std::ios::binary);
   if (!input.is_open()) {
     throw std::runtime_error("Cannot open file");
@@ -602,7 +603,7 @@ void IVF_PQFastScan::load_disk(char *filename, unsigned num_cand) {
   //   float *data =
   //       static_cast<float *>(std::aligned_alloc(alignment, rounded_size));
 
-  v_map = new AsyncVectorMap("/yinziqi/marco-30m/base.fvecs", D);
+  v_map = new AsyncVectorMap(vector_path, D);
   std::cerr << "loaded!" << std::endl;
   std::cerr << "number of vectors: " << N << std::endl;
   std::cerr << "dimension of vectors: " << D << std::endl;
@@ -675,4 +676,6 @@ IVF_PQFastScan::~IVF_PQFastScan() {
     delete[] pq_cookbook;
   if (pq_codes)
     std::free(pq_codes);
+  if (v_map)
+    delete v_map;
 };

@@ -73,8 +73,6 @@ void test(const Matrix<float> &Q, const Matrix<float> &RandQ,
         }
       }
       correct += tmp_correct;
-      std::cerr << tmp_correct << std::endl;
-      exit(1);
     }
     float time_us_per_query = total_time / Q.n + rotation_time;
     float recall = 1.0f * correct / (Q.n * k);
@@ -138,19 +136,22 @@ int main(int argc, char *argv[]) {
   std::cerr << "queryk: " << queryk << std::endl;
 
   char rotated_path[256] = "";
-  sprintf(rotated_path, "/yinziqi/%s/rotation_%s.fvecs", dataset, dataset);
+  sprintf(rotated_path, "%srotation_%s.fvecs", source, dataset);
   Matrix<float> opq(rotated_path);
 
   char query_path[256] = "";
-  sprintf(query_path, "/yinziqi/%s/query.fvecs", dataset);
+  sprintf(query_path, "%squery.fvecs", source);
   Matrix<float> query(query_path);
 
   char groundtruth_path[256] = "";
-  sprintf(groundtruth_path, "/yinziqi/%s/top%d_results.ivecs", dataset, queryk);
+  sprintf(groundtruth_path, "%stop%d_results.ivecs", source, queryk);
   Matrix<unsigned> G(groundtruth_path);
 
   char index_path[256];
-  sprintf(index_path, "/yinziqi/%s/ivfpq_%s.index", dataset, dataset);
+  sprintf(index_path, "%sivfpq_%s.index", source, dataset);
+
+  char vector_path[256];
+  sprintf(vector_path, "%sbase_aligned_grouped.fvecs", source);
 
   float sys_t, usr_t, usr_t_sum = 0, total_time = 0, search_time = 0;
   struct rusage run_start, run_end;
@@ -164,7 +165,7 @@ int main(int argc, char *argv[]) {
   rotation_time = usr_t * 1e6 / query.n;
 
   IVF_PQFastScan ivfpq;
-  ivfpq.load_disk(index_path, num_cand);
+  ivfpq.load_disk(index_path, vector_path, num_cand);
 
   ivfpq.rotate_centroid(opq);
 

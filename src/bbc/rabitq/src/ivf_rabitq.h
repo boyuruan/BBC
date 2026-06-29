@@ -109,7 +109,7 @@ public:
 
   void save(char *filename);
   void load(char *filename);
-  void load_disk(char *filename, unsigned num_cand);
+  void load_disk(char *filename, const char *vector_path, unsigned num_cand);
 };
 
 template <uint32_t D, uint32_t B>
@@ -1331,7 +1331,8 @@ template <uint32_t D, uint32_t B> void IVFRN<D, B>::load(char *filename) {
 
 // load impl
 template <uint32_t D, uint32_t B>
-void IVFRN<D, B>::load_disk(char *filename, uint32_t num_cand) {
+void IVFRN<D, B>::load_disk(char *filename, const char *vector_path,
+                            uint32_t num_cand) {
   std::ifstream input(filename, std::ios::binary);
 
   if (!input.is_open())
@@ -1425,8 +1426,7 @@ void IVFRN<D, B>::load_disk(char *filename, uint32_t num_cand) {
     factor_ip[i] = -2 / fac_norm * x_x0;
   }
   input.close();
-  v_map = new AsyncVectorMap("/yinziqi/marco-30m/base_aligned_grouped.fvecs",
-                             num_cand, D);
+  v_map = new AsyncVectorMap(vector_path, num_cand, D);
   std::cerr << "IVFRN data loaded." << std::endl;
 }
 
@@ -1516,4 +1516,6 @@ template <uint32_t D, uint32_t B> IVFRN<D, B>::~IVFRN() {
   // if(pack_codes  != NULL) std::free(pack_codes);
   if (centroid != NULL)
     std::free(centroid);
+  if (v_map != nullptr)
+    delete v_map;
 }

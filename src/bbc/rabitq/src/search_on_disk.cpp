@@ -158,6 +158,9 @@ int main(int argc, char *argv[]) {
   char index_path[256] = "";
   sprintf(index_path, "%sivfrabitq%d_B%d.index", source, numC, BB);
   std::cerr << index_path << std::endl;
+
+  char vector_path[256] = "";
+  sprintf(vector_path, "%sbase_aligned_grouped.fvecs", source);
 #if defined(FAST_SCAN)
   char result_file_view[256] = "";
   sprintf(result_file_view, "%s%s_ivfrabitq%d_B%d_fast_scan.log", result_path,
@@ -173,7 +176,7 @@ int main(int argc, char *argv[]) {
   freopen(result_file_view, "a", stdout);
 
   IVFRN<DIM, BB> ivf;
-  ivf.load_disk(index_path, num_cand);
+  ivf.load_disk(index_path, vector_path, num_cand);
 
   float sys_t, usr_t, usr_t_sum = 0, total_time = 0, search_time = 0;
   struct rusage run_start, run_end;

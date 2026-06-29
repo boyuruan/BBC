@@ -7,6 +7,7 @@
 #include <liburing.h>
 #include <limits>
 #include <sstream>
+#include <stdexcept>
 #include <unistd.h>
 #include <unordered_map>
 #include <vector>
@@ -111,11 +112,41 @@ public:
   void reset() {
     to_fetch_ids.clear();
     processed_idx = 0;
+    pending_reqs = 0;
   }
 
   uint32_t get_batch_size() { return batch_size_; }
   uint32_t get_pending_reqs() { return pending_reqs; }
   std::vector<uint32_t> &get_pending_ids() { return to_fetch_ids; }
+
+  void fetch_vectors(const std::vector<uint32_t> &ids, BucketContext *ctx) {
+    reset();
+    to_fetch_ids = ids;
+    ctx->completed_cnt = 0;
+
+    while (processed_idx < to_fetch_ids.size()) {
+      submit_fetch(ctx);
+      reap_completions();
+    }
+
+    while (pending_reqs > 0) {
+      struct io_uring_cqe *cqe = nullptr;
+      int ret = io_uring_wait_cqe(&ring, &cqe);
+      if (ret < 0) {
+        throw std::runtime_error("io_uring_wait_cqe failed: " +
+                                 std::string(strerror(-ret)));
+      }
+
+      if (cqe->res < 0) {
+        fprintf(stderr, "Read error: %s\n", strerror(-cqe->res));
+      } else {
+        ctx->completed_cnt++;
+      }
+      pending_reqs--;
+      io_uring_cqe_seen(&ring, cqe);
+      reap_completions();
+    }
+  }
 
   /**
    * 提交固定大小（batch_size_）的批次并等待完成

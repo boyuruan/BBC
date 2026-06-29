@@ -137,6 +137,9 @@ int main(int argc, char *argv[]) {
   char index_path[256];
   sprintf(index_path, "%sivfpq_%s.index", source, dataset);
 
+  char vector_path[256];
+  sprintf(vector_path, "%sbase.fvecs", source);
+
   float sys_t, usr_t, usr_t_sum = 0, total_time = 0, search_time = 0;
   struct rusage run_start, run_end;
   GetCurTime(&run_start);
@@ -149,7 +152,7 @@ int main(int argc, char *argv[]) {
   rotation_time = usr_t * 1e6 / query.n;
 
   IVF_PQFastScan ivfpq;
-  ivfpq.load_disk(index_path, num_cand);
+  ivfpq.load_disk(index_path, vector_path, num_cand);
 
   ivfpq.rotate_centroid(opq);
 

@@ -124,7 +124,7 @@ public:
   void save(char *filename);
   void save_disk(char *filename);
   void load(char *filename);
-  void load_disk(char *filename, unsigned num_cand);
+  void load_disk(char *filename, const char *vector_path, unsigned num_cand);
 };
 
 IVF_PQFastScan::IVF_PQFastScan()
@@ -322,7 +322,7 @@ void IVF_PQFastScan::load_candidate_from_disk(
     int sz = bucket.size();
     const uint32_t *id_ptr = bucket.idx_data();
     while (j < sz) {
-      candidate_ids.emplace_back(*(id + (id_ptr[j])));
+      candidate_ids.emplace_back(id_ptr[j]);
       j++;
     }
   }
@@ -349,11 +349,11 @@ void IVF_PQFastScan::load_candidate_from_disk(
     x86simdsort::keyvalue_select(dist_ptr, id_ptr, remaining_size, sz);
 
     for (unsigned i = 0; i < remaining_size; ++i) {
-      candidate_ids.emplace_back(*(id + id_ptr[i]));
+      candidate_ids.emplace_back(id_ptr[i]);
     }
   } else {
     for (unsigned i = 0; i < sz; ++i) {
-      candidate_ids.emplace_back(*(id + id_ptr[i]));
+      candidate_ids.emplace_back(id_ptr[i]);
     }
   }
   v_map->fetch_vectors(candidate_ids, bucket_context->get_vector_ptr());
@@ -403,7 +403,7 @@ void IVF_PQFastScan::load_candidate_from_disk(
     }
   }
 
-  v_map->fetch_vectors(candidate_ids, bucket_context->get_vector_ptr());
+  as_v_map->fetch_vectors(candidate_ids, bucket_context);
 }
 
 void IVF_PQFastScan::build_codebook_from_samples(
@@ -712,7 +712,8 @@ void IVF_PQFastScan::fast_scan(TopKBufferSoA &KNNs, uint8_t *LUT_uint8,
       ptr_dist += 8;
       ptr_code += 8;
       local_id += 8;
-      data += 8 * D;
+      if (data)
+        data += 8 * D;
     }
 
     // for (int i = 0; i < SIZE; i++)
@@ -748,7 +749,8 @@ void IVF_PQFastScan::fast_scan(TopKBufferSoA &KNNs, uint8_t *LUT_uint8,
         }
       }
       local_id = local_id + 1;
-      data += D;
+      if (data)
+        data += D;
     }
   }
 }
@@ -879,7 +881,8 @@ void IVF_PQFastScan::fast_scan_for_disk(TopKBufferSoA &KNNs, uint8_t *LUT_uint8,
       ptr_dist += 8;
       ptr_code += 8;
       local_id += 8;
-      data += 8 * D;
+      if (data)
+        data += 8 * D;
     }
 
     // for (int i = 0; i < SIZE; i++)
@@ -915,7 +918,8 @@ void IVF_PQFastScan::fast_scan_for_disk(TopKBufferSoA &KNNs, uint8_t *LUT_uint8,
         // }
       }
       local_id = local_id + 1;
-      data += D;
+      if (data)
+        data += D;
     }
   }
 }
@@ -992,7 +996,8 @@ void IVF_PQFastScan::fast_scan_for_asy(AsyTopKBufferSoA &KNNs,
       ptr_dist += 8;
       ptr_code += 8;
       local_id += 8;
-      data += 8 * D;
+      if (data)
+        data += 8 * D;
     }
 
     // for (int i = 0; i < SIZE; i++)
@@ -1028,7 +1033,8 @@ void IVF_PQFastScan::fast_scan_for_asy(AsyTopKBufferSoA &KNNs,
         // }
       }
       local_id = local_id + 1;
-      data += D;
+      if (data)
+        data += D;
     }
   }
 }
@@ -1267,68 +1273,19 @@ IVF_PQFastScan::improved_search_on_disk_asy(float *query, float *rd_query,
   for (int pb = 0; pb < nprobe; pb++) {
     ProbeInfo &info = probe_infos[pb];
     uint32_t c = info.cluster_id;
-    float *ptr_data = data + 1ull * start[c] * D;
     uint8_t *ptr_packed_code = packed_code + packed_start[c];
     fast_scan_for_asy(KNNs, info.LUT_uint8, info.factor, info.min_val, num_cand,
-                      ptr_packed_code, len[c], query, ptr_data, start[c]);
+                      ptr_packed_code, len[c], query, nullptr, start[c]);
     KNNs.update_th_code(pb, nprobe, as_v_map, bucket_context);
   }
 
   std::vector<std::pair<float, uint32_t>> result_ids_dist;
-  
-  // 先收集所有 top-k estimated distance 以及对应的 (重排后索引, 原始索引)
-  std::vector<std::pair<uint32_t, uint32_t>> reorder_to_original;
-  
-  for (uint32_t i = 0; i < KNNs.get_physical_threshold_bucket_id(); ++i) {
-    auto &bucket = KNNs.get_buffer()[i];
-    int sz = bucket.size();
-    const uint32_t *id_ptr = bucket.idx_data();
-    const float *dist_ptr = bucket.val_data();
-    for (int j = 0; j < sz; ++j) {
-      uint32_t reorder_idx = id_ptr[j];
-      uint32_t original_id = id[reorder_idx];
-      result_ids_dist.emplace_back(dist_ptr[j], original_id);
-      reorder_to_original.emplace_back(reorder_idx, original_id);
-    }
-  }
-  
-  // 按距离排序并取前 num_cand 个
-  std::partial_sort(result_ids_dist.begin(), 
-                    result_ids_dist.begin() + std::min(num_cand, (uint32_t)result_ids_dist.size()),
-                    result_ids_dist.end());
-  if (result_ids_dist.size() > num_cand) {
-    result_ids_dist.resize(num_cand);
-  }
-  
-  // 根据结果进行重排序
-  std::vector<std::pair<float, uint32_t>> final_result;
-  final_result.reserve(k);
-  
-  // 创建从原始ID到重排后索引的映射
-  std::unordered_map<uint32_t, uint32_t> original_to_reorder;
-  for (const auto& p : reorder_to_original) {
-    original_to_reorder[p.second] = p.first;
-  }
-  
-  for (const auto& p : result_ids_dist) {
-    uint32_t original_id = p.second;
-    auto it = original_to_reorder.find(original_id);
-    if (it != original_to_reorder.end()) {
-      uint32_t reorder_idx = it->second;
-      float actual_dist = compute_l2_distance(query, data + 1ull * reorder_idx * D, D);
-      final_result.emplace_back(actual_dist, original_id);
-    }
-  }
-  
-  // 按实际距离排序并取前 k 个
-  std::partial_sort(final_result.begin(), 
-                    final_result.begin() + std::min(k, (uint32_t)final_result.size()),
-                    final_result.end());
-  if (final_result.size() > k) {
-    final_result.resize(k);
-  }
-  
-  return final_result;
+  std::vector<uint32_t> candidate_ids;
+  candidate_ids.reserve(num_cand);
+  result_ids_dist.reserve(k);
+  load_candidate_from_disk(KNNs, candidate_ids, num_cand);
+  rerank_disk_asy(query, candidate_ids, D, k, result_ids_dist);
+  return result_ids_dist;
 }
 
 // 先收集所有 top-k estimated distance 以及对应的 id
@@ -1398,7 +1355,8 @@ IVF_PQFastScan::improved_search_on_disk_asy(float *query, float *rd_query,
   std::cerr << "loaded!" << std::endl;
 }
 
-void IVF_PQFastScan::load_disk(char *filename, unsigned num_cand) {
+void IVF_PQFastScan::load_disk(char *filename, const char *vector_path,
+                               unsigned num_cand) {
   std::ifstream input(filename, std::ios::binary);
   if (!input.is_open()) {
     throw std::runtime_error("Cannot open file");
@@ -1458,29 +1416,10 @@ void IVF_PQFastScan::load_disk(char *filename, unsigned num_cand) {
     pack_codes(pq_codes + 1ull * start[i] * pq_code_size, len[i],
                packed_code + packed_start[i], pq_code_size * 8);
   }
-  data = new float[1ull * N * D];
-  FILE *fp = fopen("/yinziqi/marco-30m/base_aligned_grouped.fvecs", "rb");
-  if (!fp) {
-    std::cerr << "Error: Could not open file " << filename << std::endl;
-    return;
-  }
-  fread(data, sizeof(float), 1ull * N * D, fp);
-  fclose(fp);
-  // for (size_t i = 0; i < N; ++i) {
-  //   // 3. 直接读取 D 个 float 到目标内存的对应位置
-  //   if (fread(data + (i * D), sizeof(float), D, fp) != (size_t)D) {
-  //     std::cerr << "Error reading vector data at row " << i << std::endl;
-  //     break;
-  //   }
-  // }
-
+  data = nullptr;
   bucket_context = new BucketContext(num_cand * 5, D);
-  // v_map = new SyncVectorMap("/yinziqi/marco-30m/base.fvecs", D, 4096);
-  v_map = new AlignedSyncVectorMap(
-      "/yinziqi/marco-30m/base_aligned_grouped.fvecs", D, 4096);
-  // as_v_map = new
-  // AsyncVectorMap("/yinziqi/marco-30m/base_aligned_grouped.fvecs",
-  //                               D, num_cand, 4096);
+  v_map = new AlignedSyncVectorMap(vector_path, D, 4096);
+  as_v_map = new AsyncVectorMap(vector_path, D, num_cand, 4096);
 
   std::cerr << "loaded!" << std::endl;
   std::cerr << "number of vectors: " << N << std::endl;
@@ -1553,4 +1492,10 @@ IVF_PQFastScan::~IVF_PQFastScan() {
     delete[] pq_cookbook;
   if (pq_codes)
     std::free(pq_codes);
+  if (v_map)
+    delete v_map;
+  if (as_v_map)
+    delete as_v_map;
+  if (bucket_context)
+    delete bucket_context;
 };
