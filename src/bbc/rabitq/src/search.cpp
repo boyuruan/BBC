@@ -75,8 +75,8 @@ void test(const Matrix<float> &Q, const Matrix<float> &RandQ,
     float average_ratio = total_ratio / (Q.n * k);
 
     cout << "------------------------------------------------" << endl;
-    cout << "nprobe = " << nprobe << " k = " << k << "num cand: " << num_cand
-         << endl;
+    cout << "nprobe = " << nprobe << " k = " << k
+         << " candidate_budget = " << k << endl;
     cout << "Recall = " << recall * 100.000 << "%\t"
          << "Ratio = " << average_ratio << endl;
     cout << "Time = " << time_us_per_query

@@ -1,0 +1,22 @@
+[project]
+name = "bbc-prep"
+version = "0.1.0"
+description = "Dataset preparation helpers for Bucket-Based Result Collector experiments"
+requires-python = ">=3.8"
+dependencies = [
+  "numpy",
+  "tqdm",
+]
+
+[project.optional-dependencies]
+faiss = ["faiss-cpu"]
+torch = ["torch"]
+legacy = ["faiss-cpu", "torch", "hnswlib", "matplotlib"]
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["bbc_prep", "bbc_prep.utils"]
+package-dir = {"" = "python"}

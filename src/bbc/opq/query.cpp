@@ -128,11 +128,11 @@ int main(int argc, char *argv[]) {
   std::cerr << "queryk: " << queryk << std::endl;
 
   char rotated_path[256] = "";
-  sprintf(rotated_path, "../OPQ/data/rotation_%s.fvecs", dataset);
+  sprintf(rotated_path, "%srotation_%s.fvecs", source, dataset);
   Matrix<float> opq(rotated_path);
 
   char query_path[256] = "";
-  sprintf(query_path, "%squery.fvecs", source, dataset);
+  sprintf(query_path, "%squery.fvecs", source);
   Matrix<float> query(query_path);
 
   char groundtruth_path[256] = "";
@@ -140,7 +140,7 @@ int main(int argc, char *argv[]) {
   Matrix<unsigned> G(groundtruth_path);
 
   char index_path[256];
-  sprintf(index_path, "../OPQ/data/ivfpq_%s.index", dataset);
+  sprintf(index_path, "%sivfpq_%s.index", source, dataset);
 
   float sys_t, usr_t, usr_t_sum = 0, total_time = 0, search_time = 0;
   struct rusage run_start, run_end;

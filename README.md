@@ -1,74 +1,127 @@
-# 🌟 Bucket-based Result Collector
+# BBC: Bucket-Based Result Collector
 
-**Bucket-based Result Collector (BBC)** is a **plug-and-play tool** designed to enhance the efficiency of existing **approximate nearest neighbor (ANN)** methods for **large-$k$ ANN queries**.  It can be seamlessly integrated with existing quantization-based methods to accelerate the collection and selection phases.
+BBC is a C++/Python research system for large-k approximate nearest-neighbor
+search. The repository contains two baseline families and their BBC-enhanced
+counterparts:
 
----
+- `IVF + PQ`
+- `IVF + PQ + BBC`
+- `IVF + RaBitQ`
+- `IVF + RaBitQ + BBC`
 
-## 🚀 Overview
+The codebase is organized as an implementation repo rather than a collection of
+one-off experiment folders. Legacy scripts are still kept next to the original
+implementations, but new work should start from the top-level scripts and CMake
+configuration.
 
-Bucket-based Result Collector introduces a bucket-based result buffer that serves as the top-k collector, along with two new re-ranking algorithms designed to accelerate the re-ranking process.
+## Repository Layout
 
-We also provide the full version paper in the github attachment file.
----
+```text
+configs/                 Example dataset/build configuration
+docs/                    Architecture and data-format notes
+python/bbc_prep/         Python data preparation tools
+scripts/                 Parameterized build and run entry points
+src/baselines/opq/       IVF+PQ baseline
+src/baselines/rabitq/    IVF+RaBitQ baseline
+src/bbc/opq/             IVF+PQ+BBC implementation
+src/bbc/rabitq/          IVF+RaBitQ+BBC implementation
+```
 
-## 🧩 Implementations
+## Dependencies
 
-This repository includes:
-- **Baselines**
-  - `IVF+PQ`
-  - `IVF+RaBitQ`
-- **BBC-enhanced versions**
-  - `IVF+PQ+BBC`
-  - `IVF+RaBitQ+BBC`
+Core C++ targets require:
 
-Each implementation demonstrates how BBC integrates with existing quantization-based AKNN indexes to improve efficiency.
+- CMake 3.20+
+- a C++17 compiler with AVX2 support
+- Eigen 3.4
 
----
+Optional targets require:
 
-## 📂 Datasets
+- Faiss and OpenBLAS for OPQ/PQ index builders
+- `libaio` for disk-backed async reranking
+- `liburing` for the OPQ io_uring path
+- `x86-simd-sort` headers, and library for targets that call
+  `x86simdsort::qselect` / `keyvalue_select`
 
-The datasets used in our experiments can be downloaded from the **public sources referenced in the paper**. (See the paper’s experiment section for detailed download links.)
+Python preparation tools use `numpy`, `faiss-cpu`, `tqdm`, and optionally
+`torch`, `hnswlib`, and `matplotlib` for the legacy helper scripts.
 
----
+## Build
 
-## 🛠️ Usage
+Use a config file to keep dataset paths and compile-time dimensions out of the
+source tree:
 
 ```bash
-# Clone the repository
-# Clone the repository
+cp configs/c4-10m.env configs/local.env
+${EDITOR:-vi} configs/local.env
+scripts/build.sh configs/local.env
+```
 
-# ---------------------------------------------------
-# 🧩 Run IVF+RaBitQ
-# (Implementation adapted from the official RaBitQ repo:
-#  https://github.com/gaoj0017/RaBitQ)
-# ---------------------------------------------------
-python data/ivf.py
-python data/rabitq.py
-cd src/RaBitQ/
-bash script/index.sh
-bash script/search.sh
-cd ../../
+The main CMake cache variables are:
 
-# ---------------------------------------------------
-# 🧠 Run IVF+PQ
-# ---------------------------------------------------
-python data/ivf.py
-python data/faiss_opq_index.py
-cd src/OPQ/
-bash script/index.sh
-bash script/search.sh
-cd ../../
+- `BBC_DIM`: vector dimension used by template-based RaBitQ targets
+- `BBC_BITS`: padded RaBitQ bit width
+- `BBC_NUM_CENTROIDS`: IVF centroid count
+- `BBC_X86_SIMD_SORT_INCLUDE_DIR`: path to `x86-simd-sort/lib`
+- `BBC_X86_SIMD_SORT_LIBRARY_DIR`: path to the built x86-simd-sort library
+- `BBC_BUILD_OPQ`: build OPQ query/index targets
+- `BBC_BUILD_BBC`: build BBC-enhanced targets
+- `BBC_BUILD_ASYNC_IO`: build disk-backed async query targets
 
-# ---------------------------------------------------
-# ⚡ Run IVF+RaBitQ+BBC
-# ---------------------------------------------------
-cd src/RaBitQ-improve/
-bash script/search.sh
-cd ../../
+## Data Preparation
 
-# ---------------------------------------------------
-# ⚡ Run IVF+PQ+BBC
-# ---------------------------------------------------
-cd src/OPQ-improve/
-bash search.sh
-cd ../../
+The canonical dataset directory contains the vector files consumed by both
+families:
+
+```text
+base.fvecs
+query.fvecs
+top<K>_results.ivecs
+centroid_<C>.fvecs
+dist_to_centroid_<C>.fvecs
+cluster_id_<C>.ivecs
+```
+
+RaBitQ additionally consumes:
+
+```text
+P_C<C>_B<B>.fvecs
+RandCentroid_C<C>_B<B>.fvecs
+RandNet_C<C>_B<B>.Ivecs
+x0_C<C>_B<B>.fvecs
+```
+
+OPQ additionally consumes:
+
+```text
+rotation_<dataset>.fvecs
+ivfpq_<dataset>.index
+```
+
+Legacy generators are available under `python/bbc_prep/`. They are being kept
+compatible with the original paper workflow while the C++ entry points move to
+parameterized scripts.
+
+## Run
+
+After building, use the top-level runner rather than editing source files:
+
+```bash
+scripts/run_query.sh configs/local.env rabitq-baseline
+scripts/run_query.sh configs/local.env rabitq-bbc
+scripts/run_query.sh configs/local.env opq-baseline
+scripts/run_query.sh configs/local.env opq-bbc
+```
+
+Disk-backed variants use:
+
+```bash
+scripts/run_query.sh configs/local.env rabitq-bbc-async
+scripts/run_query.sh configs/local.env opq-bbc-async
+```
+
+## Notes
+
+This repository still includes legacy experiment scripts in implementation
+directories for reproducibility. They may contain historical absolute paths or
+profiling commands; prefer the top-level `scripts/` wrappers for new runs.
