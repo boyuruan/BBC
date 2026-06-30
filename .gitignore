@@ -16,3 +16,23 @@ perf.data*
 __pycache__/
 *.py[cod]
 .venv/
+
+# --- investigation prototype: generated data / build artifacts (regenerable, large) ---
+*.f32
+*.u8
+*.i32
+*.u32
+*.bin
+*.npy
+.venv/
+__pycache__/
+prototype/gpu_async/index/
+prototype/gpu_async/index_lk/
+prototype/gpu_async/diskio/
+# compiled prototype binaries (ELF, no extension)
+prototype/diskio/diskio_bench
+prototype/diskio/diskio_bench2
+prototype/gpu_async/proto
+prototype/gpu_async/proto_largek
+# external symlink to agent memory
+.memory

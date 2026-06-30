@@ -1,0 +1,9 @@
+N 1000000
+d 128
+nq 1000
+nlist 2048
+nprobe 64
+M 16
+ksub 256
+dsub 8
+k_gt 100
