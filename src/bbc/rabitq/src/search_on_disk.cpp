@@ -16,7 +16,12 @@ const int MAXK = 100;
 
 long double rotation_time = 0;
 extern uint32_t rerank_count;
-int num_cand = 2000000;
+// 精排候选池大小（条数），内存 = num_cand * DIM * 4B；环境变量 BBC_NUM_CAND 可调
+static int num_cand_from_env() {
+  const char *s = std::getenv("BBC_NUM_CAND");
+  return s ? std::atoi(s) : 2000000;
+}
+int num_cand = num_cand_from_env();
 
 template <uint32_t D, uint32_t B>
 void test(const Matrix<float> &Q, const Matrix<float> &RandQ,
@@ -27,7 +32,7 @@ void test(const Matrix<float> &Q, const Matrix<float> &RandQ,
   // ========================================================================
   // Search Parameter
   //   vector<int> nprobes = {};
-  vector<int> nprobes = {1000, 1500, 2500};
+  vector<int> nprobes = {4096};
   //   for (int i = 10; i <= 100; i += 30)
   //     nprobes.push_back(i);
   // ========================================================================
@@ -72,6 +77,8 @@ void test(const Matrix<float> &Q, const Matrix<float> &RandQ,
         }
       }
       correct += tmp_correct;
+      std::cerr << "query " << i << " pool_used=" << ivf.v_map->used()
+                << std::endl;
       // std::cerr << "Query " << i << " : " << tmp_correct << " / " << k
       //           << std::endl;
     }

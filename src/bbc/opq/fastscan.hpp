@@ -1191,6 +1191,7 @@ std::vector<std::pair<float, uint32_t>>
 IVF_PQFastScan::improved_search_on_disk(float *query, float *rd_query,
                                         uint32_t num_cand, uint32_t k,
                                         uint32_t nprobe, TopKBufferSoA &KNNs) {
+  auto scan_t0 = std::chrono::steady_clock::now();
   Result centroid_dist[C];
   float *ptr_c = centroid;
   float *ptr_residual = residual;
@@ -1229,6 +1230,7 @@ IVF_PQFastScan::improved_search_on_disk(float *query, float *rd_query,
                        start[c]);
     KNNs.update_th_code(pb, nprobe);
   }
+  auto scan_t1 = std::chrono::steady_clock::now();
 
   std::vector<std::pair<float, uint32_t>> result_ids_dist;
   std::vector<unsigned> candidate_ids;
@@ -1236,6 +1238,15 @@ IVF_PQFastScan::improved_search_on_disk(float *query, float *rd_query,
   result_ids_dist.reserve(num_cand);
   load_candidate_from_disk(KNNs, candidate_ids, num_cand);
   rerank_disk(query, candidate_ids, D, k, result_ids_dist);
+  auto scan_t2 = std::chrono::steady_clock::now();
+  std::cerr << "scan="
+            << std::chrono::duration<double, std::milli>(scan_t1 - scan_t0)
+                   .count()
+            << "ms fetch+rerank="
+            << std::chrono::duration<double, std::milli>(scan_t2 - scan_t1)
+                   .count()
+            << "ms submitted=" << candidate_ids.size() << " [opq-sync]"
+            << std::endl;
   return result_ids_dist;
 }
 
@@ -1244,6 +1255,7 @@ IVF_PQFastScan::improved_search_on_disk_asy(float *query, float *rd_query,
                                             uint32_t num_cand, uint32_t k,
                                             uint32_t nprobe,
                                             AsyTopKBufferSoA &KNNs) {
+  auto scan_t0 = std::chrono::steady_clock::now();
   Result centroid_dist[C];
   float *ptr_c = centroid;
   float *ptr_residual = residual;
@@ -1278,6 +1290,7 @@ IVF_PQFastScan::improved_search_on_disk_asy(float *query, float *rd_query,
                       ptr_packed_code, len[c], query, nullptr, start[c]);
     KNNs.update_th_code(pb, nprobe, as_v_map, bucket_context);
   }
+  auto scan_t1 = std::chrono::steady_clock::now();
 
   std::vector<std::pair<float, uint32_t>> result_ids_dist;
   std::vector<uint32_t> candidate_ids;
@@ -1285,6 +1298,15 @@ IVF_PQFastScan::improved_search_on_disk_asy(float *query, float *rd_query,
   result_ids_dist.reserve(k);
   load_candidate_from_disk(KNNs, candidate_ids, num_cand);
   rerank_disk_asy(query, candidate_ids, D, k, result_ids_dist);
+  auto scan_t2 = std::chrono::steady_clock::now();
+  std::cerr << "scan="
+            << std::chrono::duration<double, std::milli>(scan_t1 - scan_t0)
+                   .count()
+            << "ms fetch+rerank="
+            << std::chrono::duration<double, std::milli>(scan_t2 - scan_t1)
+                   .count()
+            << "ms submitted=" << candidate_ids.size() << " [opq-asy]"
+            << std::endl;
   return result_ids_dist;
 }
 
@@ -1417,7 +1439,8 @@ void IVF_PQFastScan::load_disk(char *filename, const char *vector_path,
                packed_code + packed_start[i], pq_code_size * 8);
   }
   data = nullptr;
-  bucket_context = new BucketContext(num_cand * 5, D);
+  // 候选池按实际候选数分配即可（原 *5 在 num_cand>=1.5M 时必然 OOM）
+  bucket_context = new BucketContext(num_cand, D);
   v_map = new AlignedSyncVectorMap(vector_path, D, 4096);
   as_v_map = new AsyncVectorMap(vector_path, D, num_cand, 4096);
 

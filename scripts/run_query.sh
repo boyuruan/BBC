@@ -3,7 +3,7 @@ set -euo pipefail
 
 if [[ $# -lt 2 ]]; then
   echo "Usage: $0 <config.env> <target>" >&2
-  echo "Targets: rabitq-baseline rabitq-bbc rabitq-bbc-async opq-baseline opq-bbc opq-bbc-async" >&2
+  echo "Targets: rabitq-baseline rabitq-bbc rabitq-bbc-async rabitq-bbc-syncdisk opq-baseline opq-bbc opq-bbc-async" >&2
   exit 2
 fi
 
@@ -37,6 +37,9 @@ case "${TARGET}" in
     ;;
   rabitq-bbc-async)
     BIN="${BUILD_DIR}/bbc_rabitq_search_async"
+    ;;
+  rabitq-bbc-syncdisk)
+    BIN="${BUILD_DIR}/bbc_rabitq_search_syncdisk"
     ;;
   opq-baseline)
     BIN="${BUILD_DIR}/opq_search"

@@ -56,7 +56,10 @@ public:
   float *x0;       // N of floats in the Random Net algorithm
   float *centroid; // N * B floats (not N * D), note that the centroids should
                    // be randomized
-  AsyncVectorMap *v_map = nullptr;
+  DiskVectorMap *v_map = nullptr;
+  // BBC_TWO_PASS=1（load_disk 时读取）：扫描阶段不提交读，rerank 按桶序
+  // 分批取数并在凑够 K 后早停，与一遍扫描同一套桶和停止规则。
+  bool two_pass_ = false;
 
   IVFRN();
   IVFRN(const Matrix<float> &X, const Matrix<float> &_centroids,
@@ -487,11 +490,40 @@ void IVFRN<D, B>::rerank_with_io(
   constexpr size_t CL = (D * sizeof(float) + 63) / 64;
 
   // move upper→lower 和异步 IO 提交已在 nprobe 循环中分批完成，
-  // 这里只需等待所有异步 IO 完成。
-  v_map->wait_all();
+  // 这里只需等待所有异步 IO 完成（两遍扫描模式下改为按桶序分批取数）。
+  if (!two_pass_)
+    v_map->wait_all();
 
   int lower_idx = 0;
   int upper_idx = th_code - 1;
+
+  // 两遍扫描：按需取数。ensure = 提交缺失 id 并等全部在途完成
+  //（保持 has(id) ⇒ 读已完成）；prefetch = 提交但留在在途，与当前批精排重叠。
+  std::vector<uint32_t> fetch_ids;
+  fetch_ids.reserve(65536);
+  auto collect_missing = [&](const PairBucket &bucket) {
+    fetch_ids.clear();
+    const uint32_t *ip = bucket.idx_data();
+    const uint32_t sz = bucket.size();
+    for (uint32_t j = 0; j < sz; ++j)
+      if (!v_map->has(ip[j]))
+        fetch_ids.push_back(ip[j]);
+  };
+  auto ensure_bucket = [&](const PairBucket &bucket) {
+    collect_missing(bucket);
+    if (!fetch_ids.empty())
+      v_map->submit_ids_async(fetch_ids);
+    v_map->wait_all();
+  };
+  auto prefetch_bucket = [&](const PairBucket &bucket) {
+    collect_missing(bucket);
+    if (!fetch_ids.empty())
+      v_map->submit_ids_async(fetch_ids);
+  };
+  if (two_pass_ && upper_idx > lower_idx) {
+    ensure_bucket(upper_KNNs.get_buffer()[upper_idx]);
+    ensure_bucket(upper_KNNs.get_lower_buffer()[lower_idx]);
+  }
 
   while (upper_idx > lower_idx) {
     // Process upper buckets
@@ -515,6 +547,13 @@ void IVFRN<D, B>::rerank_with_io(
       }
       bucket.clear();
     };
+    if (two_pass_) {
+      // 预取下一波（近似：upper/lower 各向内一步），保持一批在途
+      if (upper_idx - 1 > lower_idx)
+        prefetch_bucket(upper_KNNs.get_buffer()[upper_idx - 1]);
+      if (lower_idx + 1 < upper_idx)
+        prefetch_bucket(upper_KNNs.get_lower_buffer()[lower_idx + 1]);
+    }
     process_bucket(upper_KNNs.get_buffer()[upper_idx]);
     process_bucket(upper_KNNs.get_lower_buffer()[lower_idx]);
 
@@ -545,6 +584,12 @@ void IVFRN<D, B>::rerank_with_io(
            upper_KNNs.get_lower_buffer()[lower_idx].size() == 0) {
       ++lower_idx;
     }
+
+    if (two_pass_ && upper_idx > lower_idx) {
+      // 波次结束：确保下一波两个桶已取回（等待全部在途，含预取）
+      ensure_bucket(upper_KNNs.get_buffer()[upper_idx]);
+      ensure_bucket(upper_KNNs.get_lower_buffer()[lower_idx]);
+    }
   }
 
   auto collect_bucket = [&](auto &bucket) {
@@ -567,6 +612,11 @@ void IVFRN<D, B>::rerank_with_io(
   int remaining_size = k - static_cast<int>(KNNs.size());
 
   if (remaining_size > 0) {
+    if (two_pass_) {
+      // 堆阶段用到的两个边界桶同样需要取回
+      ensure_bucket(upper_KNNs.get_buffer()[upper_idx]);
+      ensure_bucket(upper_KNNs.get_lower_buffer()[lower_idx]);
+    }
     MaxHeap<float, unsigned> tempres;
     float distK = std::numeric_limits<float>::max();
     auto &ex_bucket = upper_KNNs.get_exact_buffer()[upper_idx];
@@ -791,6 +841,7 @@ IVFRN<D, B>::improved_search_on_disk_asy(float *query, float *rd_query,
   std::vector<std::pair<float, uint32_t>> KNNs;
   KNNs.reserve(k);
   v_map->reset();
+  const uint32_t rerank_before = rerank_count;
   Result centroid_dist[numC];
   float *ptr_c = centroid;
   for (int i = 0; i < C; i++) {
@@ -844,6 +895,7 @@ IVFRN<D, B>::improved_search_on_disk_asy(float *query, float *rd_query,
   const float lowest = upper_KNNs.get_lower();
   const float inv_delta = 1.0f / delta;
 
+  auto scan_t0 = std::chrono::steady_clock::now();
   for (int pb = 0; pb < nprobe; pb++) {
     std::vector<uint32_t> new_global_ids;
     new_global_ids.reserve(4096);
@@ -878,8 +930,10 @@ IVFRN<D, B>::improved_search_on_disk_asy(float *query, float *rd_query,
     }
     prev_th = th;
 
-    // 收集 [0, th) 范围内 buffer + lower_buffer 的增量条目
-    for (uint32_t bi = 0; bi < th; ++bi) {
+    // 收集 [0, th) 范围内 buffer + lower_buffer 的增量条目（两遍扫描跳过：
+    // 读请求由 rerank_with_io 按桶序早停提交）
+    if (!two_pass_)
+      for (uint32_t bi = 0; bi < th; ++bi) {
       {
         const uint32_t new_sz = static_cast<uint32_t>(bufs[bi].size());
         const uint32_t *id_ptr = bufs[bi].idx_data();
@@ -895,12 +949,23 @@ IVFRN<D, B>::improved_search_on_disk_asy(float *query, float *rd_query,
         prev_low_sz[bi] = new_sz;
       }
     }
-    if (!new_global_ids.empty())
+    if (!two_pass_ && !new_global_ids.empty())
       v_map->submit_ids_async(new_global_ids);
   }
+  auto scan_t1 = std::chrono::steady_clock::now();
 
   // wait_all 已移至 rerank_with_io 开头，无需在此等待
   rerank_with_io(query, data, k, upper_KNNs, KNNs);
+  auto scan_t2 = std::chrono::steady_clock::now();
+  std::cerr << "scan="
+            << std::chrono::duration<double, std::milli>(scan_t1 - scan_t0)
+                   .count()
+            << "ms fetch+rerank="
+            << std::chrono::duration<double, std::milli>(scan_t2 - scan_t1)
+                   .count()
+            << "ms submitted=" << v_map->used()
+            << " rerank=" << (rerank_count - rerank_before)
+            << (two_pass_ ? " [2pass]" : " [1pass]") << std::endl;
   return KNNs;
 }
 
@@ -1352,7 +1417,9 @@ void IVFRN<D, B>::load_disk(char *filename, const char *vector_path,
   u = new float[B];
 #if defined(RANDOM_QUERY_QUANTIZATION)
   std::random_device rd;
-  std::mt19937 gen(rd());
+  // BBC_RQ_SEED 固定 u 的种子（A/B 对照用）；不设则保持原有随机行为
+  const char *seed_env = getenv("BBC_RQ_SEED");
+  std::mt19937 gen(seed_env ? static_cast<unsigned>(atoi(seed_env)) : rd());
   std::uniform_real_distribution<> uniform(0.0, 1.0);
   for (int i = 0; i < B; i++)
     u[i] = uniform(gen);
@@ -1396,7 +1463,26 @@ void IVFRN<D, B>::load_disk(char *filename, const char *vector_path,
 
   input.read((char *)centroid, C * B * sizeof(float));
   //   input.read((char *)data, 1ull * N * D * sizeof(float));
-  input.read((char *)binary_code, 1ull * N * B / 64 * sizeof(uint64_t));
+  // save() writes the raw data block before binary_code; out-of-core indexes
+  // may omit it entirely. Decide from the remaining file size whether the
+  // data block is present, and skip it only when it is (fixes async recall).
+  const uint64_t code_bytes = 1ull * N * B / 64 * sizeof(uint64_t);
+  const uint64_t data_bytes = 1ull * N * D * sizeof(float);
+  const std::streampos code_off = input.tellg();
+  input.seekg(0, std::ios::end);
+  const uint64_t remaining =
+      static_cast<uint64_t>(input.tellg() - code_off);
+  input.seekg(code_off);
+  if (remaining == data_bytes + code_bytes) {
+    input.seekg(data_bytes, std::ios::cur);
+  } else if (remaining != code_bytes) {
+    std::cerr << "Index file size mismatch after centroid: " << remaining
+              << " bytes remain, expected " << code_bytes
+              << " (no data block) or " << (data_bytes + code_bytes)
+              << " (with data block)" << std::endl;
+    exit(-1);
+  }
+  input.read((char *)binary_code, code_bytes);
 
 #if defined(FAST_SCAN)
   packed_start = new uint32_t[C];
@@ -1426,7 +1512,10 @@ void IVFRN<D, B>::load_disk(char *filename, const char *vector_path,
     factor_ip[i] = -2 / fac_norm * x_x0;
   }
   input.close();
-  v_map = new AsyncVectorMap(vector_path, num_cand, D);
+  v_map = new DiskVectorMap(vector_path, num_cand, D);
+  const char *tp_env = getenv("BBC_TWO_PASS");
+  two_pass_ = tp_env && tp_env[0] == '1';
+  std::cerr << "[IVFRN] two_pass=" << (two_pass_ ? 1 : 0) << std::endl;
   std::cerr << "IVFRN data loaded." << std::endl;
 }
 

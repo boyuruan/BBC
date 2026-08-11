@@ -26,7 +26,7 @@ void test(const Matrix<float> &Q, const Matrix<float> &RandQ,
   // ========================================================================
   // Search Parameter
   //   vector<int> nprobes = {};
-  vector<int> nprobes = {900};
+  vector<int> nprobes = {4096};
   //   for (int i = 10; i <= 100; i += 30)
   //     nprobes.push_back(i);
   // ========================================================================

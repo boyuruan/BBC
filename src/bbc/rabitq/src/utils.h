@@ -39,14 +39,25 @@ public:
       : D(d), max_events(max_ctx), max_cache_size(cache_capacity),
         pool_used(0), pipeline_submitted_(0), pipeline_completed_(0) {
 
-    fd = open(path, O_RDONLY);
+    // O_DIRECT whenever the record size allows it (set env BBC_AIO_DIRECT=0
+    // to force buffered IO); fall back to buffered IO if O_DIRECT fails.
+    const char *direct_env = getenv("BBC_AIO_DIRECT");
+    bool want_direct = !(direct_env && direct_env[0] == '0');
+    // 纯 raw float 格式（base_aligned_grouped.fvecs），无 per-record dim header
+    record_size = D * sizeof(float);
+    fd = -1;
+    if (want_direct && record_size % 512 == 0)
+      fd = open(path, O_RDONLY | O_DIRECT);
+    if (fd < 0)
+      fd = open(path, O_RDONLY);
     if (fd < 0) {
       perror("Failed to open base file");
       exit(-1);
     }
+    std::cerr << "[AsyncVectorMap] Mode: "
+              << ((fcntl(fd, F_GETFL) & O_DIRECT) ? "O_DIRECT" : "Buffered IO")
+              << std::endl;
 
-    // 纯 raw float 格式（base_aligned_grouped.fvecs），无 per-record dim header
-    record_size = D * sizeof(float);
     ctx = 0;
     if (io_setup(max_ctx, &ctx) != 0) {
       perror("io_setup failed");
@@ -54,7 +65,8 @@ public:
     }
 
     size_t total_bytes = max_cache_size * D * sizeof(float);
-    if (posix_memalign((void **)&pool_base, 64, total_bytes) != 0) {
+    // 4096-aligned so pool slots stay valid O_DIRECT buffers
+    if (posix_memalign((void **)&pool_base, 4096, total_bytes) != 0) {
       perror("Pool allocation failed");
       exit(-1);
     }
@@ -73,6 +85,10 @@ public:
     pipeline_cbs_.clear();
     pipeline_p_cbs_.clear();
   }
+
+  size_t used() const { return pool_used; }
+
+  inline bool has(uint32_t id) const { return id_to_ptr_.count(id) != 0; }
 
   inline float *get_vector(uint32_t id) const {
     auto it = id_to_ptr_.find(id);
@@ -94,6 +110,13 @@ public:
         continue; // 已经在 pool 中，跳过
 
       size_t slot = pool_used++;
+      if (slot >= max_cache_size) {
+        fprintf(stderr,
+                "VectorMap pool exhausted (%zu candidates); "
+                "increase BBC_NUM_CAND\n",
+                max_cache_size);
+        exit(-1);
+      }
       float *target_ptr = pool_base + slot * D;
       size_t offset = 1ULL * gid * record_size;
 
@@ -287,6 +310,105 @@ public:
     close(fd);
   }
 };
+
+// SyncVectorMap: same interface as AsyncVectorMap, but every submit is a
+// blocking pread (QD=1 "CPU sync" disk path); wait_all is a no-op.
+class SyncVectorMap {
+private:
+  int fd;
+  size_t D;
+  size_t record_size; // 每条记录大小（纯 raw float: D * sizeof(float)）
+  float *pool_base;
+  size_t max_cache_size;
+  size_t pool_used;
+  robin_hood::unordered_flat_map<uint32_t, uint32_t> id_to_ptr_;
+
+public:
+  SyncVectorMap(const char *path, size_t cache_capacity, size_t d,
+                unsigned max_ctx = 4096)
+      : D(d), max_cache_size(cache_capacity), pool_used(0) {
+    const char *direct_env = getenv("BBC_AIO_DIRECT");
+    bool want_direct = !(direct_env && direct_env[0] == '0');
+    record_size = D * sizeof(float);
+    fd = -1;
+    if (want_direct && record_size % 512 == 0)
+      fd = open(path, O_RDONLY | O_DIRECT);
+    if (fd < 0)
+      fd = open(path, O_RDONLY);
+    if (fd < 0) {
+      perror("Failed to open base file");
+      exit(-1);
+    }
+    std::cerr << "[SyncVectorMap] Mode: "
+              << ((fcntl(fd, F_GETFL) & O_DIRECT) ? "O_DIRECT" : "Buffered IO")
+              << std::endl;
+
+    if (posix_memalign((void **)&pool_base, 4096,
+                       max_cache_size * record_size) != 0) {
+      perror("Pool allocation failed");
+      exit(-1);
+    }
+    id_to_ptr_.reserve(cache_capacity);
+  }
+
+  void reset() {
+    id_to_ptr_.clear();
+    pool_used = 0;
+  }
+
+  size_t used() const { return pool_used; }
+
+  inline bool has(uint32_t id) const { return id_to_ptr_.count(id) != 0; }
+
+  inline float *get_vector(uint32_t id) const {
+    auto it = id_to_ptr_.find(id);
+    if (it != id_to_ptr_.end()) {
+      return pool_base + (static_cast<size_t>(it->second) * D);
+    } else {
+      std::cerr << "Error: SyncVectorMap miss id " << id << std::endl;
+      exit(-1);
+    }
+  }
+
+  // submit 立即阻塞 pread 进对应槽位
+  void submit_ids_async(const std::vector<uint32_t> &global_ids) {
+    for (uint32_t gid : global_ids) {
+      if (id_to_ptr_.count(gid))
+        continue;
+      size_t slot = pool_used++;
+      if (slot >= max_cache_size) {
+        fprintf(stderr,
+                "VectorMap pool exhausted (%zu candidates); "
+                "increase BBC_NUM_CAND\n",
+                max_cache_size);
+        exit(-1);
+      }
+      float *target_ptr = pool_base + slot * D;
+      ssize_t r = pread(fd, target_ptr, record_size,
+                        (off_t)(1ULL * gid * record_size));
+      if (r != (ssize_t)record_size) {
+        perror("pread");
+        exit(-1);
+      }
+      id_to_ptr_[gid] = static_cast<uint32_t>(slot);
+    }
+  }
+
+  void wait_all() {} // 无在途请求，空操作
+
+  ~SyncVectorMap() {
+    if (pool_base)
+      free(pool_base);
+    close(fd);
+  }
+};
+
+// 磁盘向量表实现选择：默认 libaio 异步，-DBBC_SYNC_DISK 编译出阻塞 pread 变体
+#if defined(BBC_SYNC_DISK)
+using DiskVectorMap = SyncVectorMap;
+#else
+using DiskVectorMap = AsyncVectorMap;
+#endif
 
 typedef std::pair<float, uint32_t> Result;
 typedef std::priority_queue<Result> ResultHeap;

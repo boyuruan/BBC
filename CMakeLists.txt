@@ -111,6 +111,14 @@ if(BBC_BUILD_BBC AND Eigen3_FOUND AND BBC_HAS_X86_SIMD_SORT)
     target_compile_definitions(bbc_rabitq_search_async PRIVATE FAST_SCAN)
     bbc_add_x86simdsort(bbc_rabitq_search_async)
     target_link_libraries(bbc_rabitq_search_async PRIVATE aio)
+
+    bbc_add_rabitq_target(
+      bbc_rabitq_search_syncdisk
+      src/bbc/rabitq/src/search_on_disk_sync.cpp
+      src/bbc/rabitq/src)
+    target_compile_definitions(bbc_rabitq_search_syncdisk PRIVATE FAST_SCAN BBC_SYNC_DISK)
+    bbc_add_x86simdsort(bbc_rabitq_search_syncdisk)
+    target_link_libraries(bbc_rabitq_search_syncdisk PRIVATE aio)
   endif()
 elseif(BBC_BUILD_BBC AND NOT Eigen3_FOUND)
   message(STATUS "Skipping BBC-enhanced targets: Eigen3 was not found.")

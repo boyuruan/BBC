@@ -6,13 +6,21 @@
 #include <matrix.hpp>
 #include <queue>
 #include <random>
+#include <type_traits>
 #include <utils.hpp>
 
 using namespace std;
 long double rotation_time = 0;
 extern uint32_t rerank_count;
-int num_cand = 200000;
+// 候选数 BBC_NUM_CAND 可调（默认 200000）；nprobe BBC_NPROBE 可调（默认 200）；
+// BBC_OPQ_SYNC=1 走批量阻塞 pread 的 sync-batched 路径
+static int num_cand_from_env() {
+  const char *s = std::getenv("BBC_NUM_CAND");
+  return s ? std::atoi(s) : 200000;
+}
+int num_cand = num_cand_from_env();
 
+template <typename BufferT>
 void test(const Matrix<float> &Q, const Matrix<float> &RandQ,
           const Matrix<unsigned> &G, IVF_PQFastScan &ivf, int k) {
   float sys_t, usr_t, usr_t_sum = 0, total_time = 0, search_time = 0;
@@ -20,15 +28,15 @@ void test(const Matrix<float> &Q, const Matrix<float> &RandQ,
 
   // ========================================================================
   // Search Parameter
-  vector<int> nprobes = {200};
+  const char *np_env = std::getenv("BBC_NPROBE");
+  vector<int> nprobes = {np_env ? atoi(np_env) : 200};
   //   for (int i = 10; i <= 320; i += 30)
   //     nprobes.push_back(i);
   uint32_t NUM_BUCKETS = 80;
   uint32_t PSEUDO_BUCKETS = 256;
 
   for (auto nprobe : nprobes) {
-    // TopKBufferSoA KNNs(num_cand, NUM_BUCKETS, PSEUDO_BUCKETS);
-    AsyTopKBufferSoA KNNs(num_cand, NUM_BUCKETS, PSEUDO_BUCKETS);
+    BufferT KNNs(num_cand, NUM_BUCKETS, PSEUDO_BUCKETS);
     float total_time = 0;
     float total_ratio = 0;
     int correct = 0;
@@ -39,14 +47,15 @@ void test(const Matrix<float> &Q, const Matrix<float> &RandQ,
       KNNs.reset();
       // ivf.as_v_map->reset();
       GetCurTime(&run_start);
-      //   result_ids_dist = ivf.improved_search_on_disk(Q.data + i * Q.d,
-      //                                                 RandQ.data + i *
-      //                                                 RandQ.d, num_cand, k,
-      //                                                 nprobe, KNNs);
-
-      result_ids_dist = ivf.improved_search_on_disk_asy(
-          Q.data + i * Q.d, RandQ.data + i * RandQ.d, num_cand, k, nprobe,
-          KNNs);
+      if constexpr (std::is_same<BufferT, TopKBufferSoA>::value) {
+        result_ids_dist = ivf.improved_search_on_disk(
+            Q.data + i * Q.d, RandQ.data + i * RandQ.d, num_cand, k, nprobe,
+            KNNs);
+      } else {
+        result_ids_dist = ivf.improved_search_on_disk_asy(
+            Q.data + i * Q.d, RandQ.data + i * RandQ.d, num_cand, k, nprobe,
+            KNNs);
+      }
 
       GetCurTime(&run_end);
       GetTime(&run_start, &run_end, &usr_t, &sys_t);
@@ -173,7 +182,13 @@ int main(int argc, char *argv[]) {
   sprintf(result_file_view, "%s%s_ivfpq_scan.log", "./results/", dataset);
   freopen(result_file_view, "a", stdout);
 
-  test(query, RandQ, G, ivfpq, queryk);
+  const char *sync_env = std::getenv("BBC_OPQ_SYNC");
+  bool opq_sync = sync_env && sync_env[0] == '1';
+  std::cerr << "[opq] sync=" << (opq_sync ? 1 : 0) << std::endl;
+  if (opq_sync)
+    test<TopKBufferSoA>(query, RandQ, G, ivfpq, queryk);
+  else
+    test<AsyTopKBufferSoA>(query, RandQ, G, ivfpq, queryk);
   fclose(stdout);
   return 0;
 }

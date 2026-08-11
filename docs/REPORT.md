@@ -3,6 +3,9 @@
 > 一份把整条调研线(GPU 检索加速 + CPU/out-of-core 异步 IO)收口的自洽报告。
 > 详细数据见各分文档与 `prototype/` 下的 README；本报告给全貌、结论、与统一主线。
 > 硬件：RTX 4090 Laptop（16 GB，Ada）、32 核 / 30 GB RAM、NVMe ext4、CUDA 13.1。
+>
+> **2026-07 补章见 §8**：用仓内真实 BBC 二进制 + 10M GPU 原型完成了受控四系统对比、
+> CPU 两遍扫描实验、IVF-PQ 对照，§7 的"非精确 binary"边界已被补章覆盖。
 
 ---
 
@@ -126,3 +129,85 @@ nprobe  scan    recall  e2eQPS  | scan     recall  e2eQPS
 - MS MARCO 用前 10M、TREC-DL 1677 query；sync 在 top-100k ~11s/q 故部分配置用子集(32 query)，前沿用满 1677。
 - GPU 端到端的 ~6% 受 scan 内核未极致优化影响(优化后收集器占比会升，但 scan 天然碰更多数据，收益仍有限)。
 - 1677 query 的 fetch QPS ~3.1 比 32 query 的 4.4 低(更多 query=设备更冷)——以满量数为准。
+
+---
+
+## 8. 2026-07 补章：真二进制四系统对比、两遍扫描、IVF-PQ 对照
+
+> 本章全部用**仓内真实 BBC 二进制**（`bbc_rabitq_search{,_async,_syncdisk}`，branch `cpu-two-pass` 工作区）与 **10M GPU 原型**（`prototype/gpu_async/proto_msmarco.cu`）实测，覆盖 §7"非精确 binary"的边界。
+> 数据源文件：`results/wit1m-compare/SUMMARY.md`、`results/msmarco-compare/SUMMARY{,-2pass,-opq}.md`。
+> 统一环境：i9-13900HX（CPU 二进制单线程）/ 30GB RAM；RTX 4090 Laptop 16GB；Samsung PM9A1 NVMe（4K 随机读 QD1 ~52MB/s、QD64 ~2.0-2.2GB/s，实测 `results/msmarco-compare/disk_bench.txt`）；全程 O_DIRECT。
+
+### 8.1 四系统受控对比（全部 BBC 桶收集器）
+
+**内存态**（WIT1M 1M×128，nlist=2048/nprobe=600/K=10000/nq=1000，recall 对齐 ~0.928，wall clock 中位）：
+
+| | recall | 每 query | QPS |
+|---|---|---|---|
+| CPU sync（全驻 RAM） | 0.9269 | 4.88 ms | 205 |
+| GPU sync（全驻 VRAM） | 0.9280 | 0.354 ms | 2827 |
+| CPU async（raw 走 libaio） | 0.9242 | 47.4 ms | 21.1 |
+| GPU async（raw 走 pinned→4流PCIe） | 0.9280 | 2.85 ms | 350 |
+
+→ **GPU sync 13.8×、async 16.6×**。1M 下 async 是纯开销（两边 raw 都装得下，异步只是模拟）。
+
+**磁盘态**（MS MARCO 10M×1024，raw 41GB O_DIRECT，码在 RAM/VRAM，nlist=8192/nprobe=4096 ~6.1M 候选/q，K=100K nq=16 / K=1M nq=8，recall 对齐）：
+
+| K=100K（recall~0.98） | 每 query | K=1M（recall~0.907） | 每 query |
+|---|---|---|---|
+| CPU sync（阻塞 QD1） | 55.2 s | CPU sync | 262 s |
+| GPU sync（阻塞 QD1） | 25.4 s | GPU sync | 118 s |
+| CPU async（libaio QD64） | 1.57 s | CPU async | 7.4 s |
+| GPU async（libaio→pinned→4流） | 0.663 s | GPU async | 3.08 s |
+
+→ **GPU/CPU：sync 2.2×、async 2.4×（两个 K 一致）；每设备 async/sync 35-38×（=盘的 QD 效应）**。内存态的 13.8× 到磁盘态缩到 2.4×，且残余 2.4× 几乎 1:1 来自**取数字节差**（CPU 桶准入边扫边取 4.35GB/q vs GPU 先剪后取 1.31GB/q）——两侧都顶在同一块盘上限，计算完全被淹没。GPU async 实测 H2D 有效带宽 12.6 GB/s（pinned 上限的 99%）但在 10M 下被盘压到 2.0 GB/s。
+
+### 8.2 两遍扫描（先剪后取）：CPU 补上取数纪律 → GPU 优势基本消失
+
+`BBC_TWO_PASS=1`（branch `cpu-two-pass`）：第一遍扫码不发读；扫完按桶序（est 序）分批取、边取边精排，命中停止规则即不再发后续批次。同一套桶与停止规则 → **recall 与一遍逐位一致**（固定 `BBC_RQ_SEED` 同 seed A/B 验证）。
+
+| 固定 seed，recall 完全相同 | 一遍 async | 两遍 async | 提升 |
+|---|---|---|---|
+| K=100K（0.977371） | 25.25 s/16q，取 65-81万/q | 10.63 s/16q，取 19-26万/q | **2.38×** |
+| K=1M（0.934888） | 59.1 s/8q，取 390-545万/q | 32.5 s/8q，取 160-250万/q | **1.82×** |
+
+sync 模式同样受益（K=100K 885s→294s，**3.0×**）。两遍的 submitted/rerank≈1.0（取的每一个都精排）；内存峰值 K=1M 从 26.2GB 降到 14.7GB（一遍在 6M pool 下还有爆池风险）。
+
+**对照 GPU async：K=100K 0.66 vs 0.66 s/q 打平；K=1M 4.1 vs 3.1 s/q（GPU 剩 1.32×，来自更紧的 lo≤tau 剪枝 + 更深的预取流水 + 单线程精排暴露——全部是算法/工程差，非设备差）。** 这闭环验证了 §4 主线在磁盘态的形式：瓶颈是共享的盘，设备选型退居次席。
+
+### 8.3 IVF-PQ 对照：无下界量化在磁盘态的代价
+
+同 partition、同码长（PQ M=256×4bit = 128B/vec ≡ RaBitQ 1024-bit）、同查询/GT。PQ 的 ADC 是点估计、**无 per-vector 下界**，做不了 provable 先剪后取（只能"扫完按预算全取→全量精排"）：
+
+- **K=100K recall 对齐 ~0.978**：PQ 取 80万/q（3.28GB）vs RaBitQ 两遍 ~25.6万/q（1.05GB）→ **PQ 多搬 3.1× 字节、慢 2.2×**。PQ vs RaBitQ 一遍几乎完全相等（80万 vs 65-81万、24.7s vs 25.1s）——PQ 的全取行为结构上就是一遍扫描。
+- **K=1M 是可达性差距**：同取 250万/q，PQ recall 0.826 vs RaBitQ 0.935（**−10.9pt**）；PQ 在内存预算内根本到不了 0.935（外推到取 500万也只有 ~0.90-0.94）。K=1M 要捞数据集的 10%，点估计误差尾部的真邻居永远进不了候选；RaBitQ 的 lo=est−ε 恰好按误差形状放大超集。
+
+**这把 §2.4 的"下界护城河"从剪枝效率问题升级为磁盘态的 recall 可达性问题。**
+
+### 8.4 与 BBC 论文（VLDB）的对照
+
+读原文（`BBC_for_VLDB.pdf`）后对本章结论的校准：
+
+- 论文的 BBC = 桶式结果缓冲 + **两个**重排序算法：RaBitQ 线用上下界把候选分三类、只精排边缘（k=100k 精排数减半）；PQ 线明确 "cannot reduce the number of objects to be re-ranked"，early re-ranking 只降 cache miss。论文**全部是内存态实验**（128GB RAM），成本模型是 L1 miss + CPU 时间，通篇无 IO 讨论。
+- 因此："桶收集器在磁盘态被磨平"与论文机制（收益全部来自 L1 cache）一致且被本章实测证实；"有收益的是重排序策略"应精确化为**"有收益的是精排数量的削减，而这只有带误差界的量化方法能做"**——论文的内存态不对称（1.8× vs 1.3×）在磁盘态放大为字节差 3.1×、直至 recall 不可达。
+- 论文数据集含 MSMARCO 18M×768；本仓实验用的是 MS MARCO v2.1 doc segmented 10M×1024 变体，非同一份。
+
+### 8.5 两个开放问题的分析（验证实验已设计未跑，标注为预测）
+
+- **Q1 内存态 CPU 两遍 vs GPU**：预测**仍 ~13.8×**。内存态 CPU 的桶准入+早停本来就只精排最小集合（65k ≈ GPU 的 69k），两遍 patch 改的是磁盘取数调度，对内存态是恒等变换；13.8× 来自并行度。唯一未知：CPU 内存态相位分解（scan vs 精排随机访存）——若精排访存占大头，"无桶维护 lean 两遍"可能省 1.2-1.5×（GPU 优势降至 ~9-11×）。
+- **Q2 磁盘态 GPU 是否零加速**：**不是零，但残余可全部归因**。K=100K 已打平；K=1M 的 1.32× = 剪枝松紧（CPU 桶 slack 多取 ~30%）+ 预取深度（一波 vs 8槽4流）+ 单线程精排暴露——全是设备无关的算法/工程差。**GPU 仍会赢的边界**：更快的盘（RAID/Optane 使计算重新成为瓶颈）、更高维度、多 GPU 吞吐、码也放不进 RAM 的 100M+ 规模。
+- 两个验证实验（内存态相位分解 + lean 变体；两遍预取加深 K=1M 重跑）已在 plan 中定义，尚未执行。
+
+### 8.6 方法论教训（后续实验必读）
+
+- **K=1M 的 recall 随逐进程随机量化 seed 摆动可达 3pt**（90.5% vs 93.5% 同代码）——跨 seed 比较无意义，A/B 必须固定 `BBC_RQ_SEED`；K=100K 抖动 <0.3pt。
+- CPU 二进制内部计时是 user CPU time，async 的 IO 等待不进账——**一律外用 wall clock**。
+- CPU recall 计算要求 GT ivecs 每行按 id 升序（merge-intersection）；rank 序的 GT 会算出 ~0.1% 的假 recall。
+- `bbc_rabitq_search_async` 的 fetch pool（`BBC_NUM_CAND`）耗尽是硬失败；一遍 K=1M 需 6M（24GB），两遍峰值 ≤11GB。
+- 多系统共享一块 NVMe 时**必须串行跑**，并行会互相污染盘测量。
+
+### 8.7 本章产物索引
+
+- 结果：`results/wit1m-compare/SUMMARY.md`、`results/msmarco-compare/SUMMARY.md`（四系统）、`SUMMARY-2pass.md`（两遍）、`SUMMARY-opq.md`（IVF-PQ）、`disk_bench.txt`（QD 基准）；各 cell 原始 log 同目录。
+- 代码（branch `cpu-two-pass` 工作区，未 commit）：`BBC_TWO_PASS`/`BBC_NUM_CAND`/`BBC_RQ_SEED`/`BBC_AIO_DIRECT` 开关 + `SyncVectorMap`/`bbc_rabitq_search_syncdisk` + `load_disk` seek 修复 + OPQ 侧 BucketContext 系数/env/sync 启用；`prototype/gpu_async/proto_msmarco.cu`（10M 双模式原型）、`proto_largek_{sync,async}.cu`、`prep_opq_msmarco.py`、`gt1m.cu`、`verify_idx.py`；`prototype/gpu_async/export_cpu_*.py`（index_lk/idx → CPU 格式）。
+- 词汇：`GLOSSARY.md`（GPU BBC query pipeline 词条，待确认）。

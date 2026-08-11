@@ -227,3 +227,75 @@ show BBC's large-k advantage in its native, collector-bound regime.
   nprobe / CB / M lifts it but does not change the overlap conclusions.
 - `select` uses a full bitonic sort of MAXC=8192 per query — a placeholder; the
   large-k GPU collector (the research wedge) is out of scope for this prototype.
+
+## CPU vs GPU four-system comparison (2026-07-18, this machine)
+
+All four systems run IVF-RaBitQ large-k with the BBC bucket collector:
+WIT1M 1Mx128d, nq=1000, nlist=2048, nprobe=600, K=10000, wall clock,
+median of 3. CPU = i9-13900HX (binaries are single-threaded), GPU = RTX 4090
+Laptop 16GB. CPU side uses the repo binaries `bbc_rabitq_search{,_async}`
+(rebuilt DIM=128/C=2048, plus a one-line `load_disk` seek fix); GPU side uses
+`proto_largek_sync.cu` and the new `proto_largek_async.cu` (pinned-host raw
+vectors, 4 transfer streams, chunked H2D gather overlapped with scan/rerank).
+Recall matched at ~0.928 (GPU M4=35000, ~69k reranks/query; CPU ~65k).
+
+| system    | recall@10000 | wall/1000q | latency/q | QPS  |
+|-----------|--------------|------------|-----------|------|
+| CPU sync  | 0.9269       | 4.88 s     | 4.88 ms   | 205  |
+| GPU sync  | 0.9280       | 353.7 ms   | 0.354 ms  | 2827 |
+| CPU async | 0.9242       | 47.38 s    | 47.38 ms  | 21.1 |
+| GPU async | 0.9280       | 2.854 s    | 2.854 ms  | 350  |
+
+- **sync pair: GPU 13.8x CPU; async pair: GPU 16.6x CPU** (throughput).
+- async vs sync per device: CPU 9.7x slower, GPU 8.1x slower — at 1M async is
+  pure overhead (CPU served from page cache; GPU streams 35.6 GB over PCIe at
+  12.6 GB/s = 99% of the pinned ceiling). The async regime only pays off when
+  raw data no longer fits the compute device's memory.
+- CPU async bottleneck is not bandwidth but ~65k 512-byte libaio preads/query
+  (83% of wall in sys time); GPU async hides scan+D2H fully under PCIe DMA.
+
+Full numbers, traps, and raw logs: `results/wit1m-compare/SUMMARY.md`.
+
+## MS MARCO 10M out-of-core comparison (2026-07-19)
+
+Four-system BBC comparison at true out-of-core scale: 10M x 1024d, raw 41 GB
+on NVMe (O_DIRECT), codes in RAM/VRAM. nlist=8192, nprobe=4096, K=100K (nq=16)
+and K=1M (nq=8), recall-matched, wall clock. New: `proto_msmarco.cu`
+(single binary, `--sync` blocking-QD1 vs default libaio QD64 -> pinned -> 4
+stream H2D pipeline), CPU `bbc_rabitq_search_syncdisk` (SyncVectorMap).
+GT-1M computed by GPU brute force (`gt1m.cu`, CPU float64-validated).
+
+| system    | recall@100K | s/q | recall@1M | s/q   |
+|-----------|-------------|-----|-----------|-------|
+| CPU sync  | 0.979-0.980 | 55.2 | 0.9077   | 262   |
+| GPU sync  | 0.9843      | 25.4 | 0.9077   | 118   |
+| CPU async | 0.980-0.982 | 1.57 | 0.9054   | 7.38  |
+| GPU async | 0.9843      | 0.663| 0.9077   | 3.08  |
+
+- **GPU/CPU: 2.2x (sync pair), 2.4x (async pair)** at both K — vs 13.8x for
+  the same pair in-memory at 1M. Out-of-core, everything is pinned to the
+  NVMe (QD1 ~52 MB/s, QD64 ~2.0-2.2 GB/s); the residual GPU edge is its
+  2.6-3.3x smaller fetch volume (tight bound-prune vs CPU's bucket-admission
+  fetch), not compute.
+- **async/sync per device: 35-38x** — exactly the disk's QD effect.
+- Full analysis: `results/msmarco-compare/SUMMARY.md`.
+
+## Follow-ups (2026-07-20): CPU two-pass and IVF-PQ on disk
+
+Two follow-up experiments on the 10M setup, using the repo's real CPU binaries
+(branch `cpu-two-pass`, uncommitted):
+
+- **CPU two-pass fetch** (`BBC_TWO_PASS=1`): scan without fetching, then
+  bucket-ordered paced fetch with early stop. Recall bit-identical to
+  one-pass (fixed BBC_RQ_SEED). Async: 2.38x (K=100K) / 1.82x (K=1M);
+  fetch bytes /3.1 (K=100K). **CPU two-pass async ties GPU async at K=100K
+  (0.66 s/q)** and is 1.32x behind at K=1M (looser prune + shallower
+  prefetch + single-thread rerank). Details: `results/msmarco-compare/SUMMARY-2pass.md`.
+- **IVF-PQ (OPQ) on disk**: PQ's ADC has no per-vector lower bound, so no
+  provable prune-then-fetch. At matched recall ~0.978 (K=100K) OPQ fetches
+  3.1x more bytes than RaBitQ two-pass; at K=1M OPQ cannot reach RaBitQ's
+  0.935 recall at all (0.826 at 2.5M fetch, memory-capped). The lower bound's
+  value in the disk regime is recall reachability, not just byte savings.
+  Details: `results/msmarco-compare/SUMMARY-opq.md`.
+
+Full narrative: `docs/REPORT.md` §8.
